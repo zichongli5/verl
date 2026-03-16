@@ -16,6 +16,7 @@ The main entry point to run the PPO algorithm
 """
 
 import datetime
+import importlib
 import json
 import logging
 import os
@@ -82,11 +83,22 @@ from verl.utils.model import convert_weight_keys
 from verl.utils.profiler import DistProfiler, DistProfilerExtension, ProfilerConfig, log_gpu_memory_usage, simple_timer
 from verl.utils.profiler.performance import reduce_timing, topk_reduce_ratio_min_max
 from verl.utils.py_functional import convert_to_regular_types
+from verl.utils.qlora import (
+    disable_non_float_trainable_params,
+    enforce_lora_backbone_freeze,
+    is_missing_weight_attr_error,
+    is_peft_lora_injection_error,
+    is_qlora_mode,
+    is_quantized_model_config,
+    maybe_prepare_model_for_qlora,
+    temporary_weight_proxies_for_qlora,
+    validate_rollout_load_format_for_qlora,
+)
 
 # QAT support
 from verl.utils.qat import apply_qat, enable_qat_fuse
 from verl.utils.ray_utils import get_event_loop
-from verl.utils.transformers_compat import get_auto_model_for_vision2seq
+from verl.utils.transformers_compat import get_auto_model_for_vision2seq, patch_transformers_auto_docstring_uniontype
 from verl.workers.config import FSDPCriticConfig, FSDPEngineConfig, HFModelConfig, RolloutConfig
 from verl.workers.config.optimizer import build_optimizer
 from verl.workers.rollout import get_rollout_class
@@ -138,6 +150,24 @@ def get_vl_model_vision_tower(vl_model_instance):
         # transformers < 4.52.0
         return vl_model_instance.visual
     return None
+
+
+def _load_class_from_path(class_path: str):
+    if not class_path:
+        raise ValueError("custom model class path is empty")
+    if ":" in class_path:
+        module_name, class_name = class_path.split(":", maxsplit=1)
+    elif "." in class_path:
+        module_name, class_name = class_path.rsplit(".", maxsplit=1)
+    else:
+        raise ValueError(
+            f"Invalid class path '{class_path}'. Expected 'module.submodule:ClassName' or "
+            "'module.submodule.ClassName'."
+        )
+    module = importlib.import_module(module_name)
+    if not hasattr(module, class_name):
+        raise AttributeError(f"Class '{class_name}' not found in module '{module_name}'.")
+    return getattr(module, class_name)
 
 
 class ActorRolloutRefWorker(Worker, DistProfilerExtension):
@@ -194,6 +224,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         self.ulysses_sharding_manager = FSDPUlyssesShardingManager(self.ulysses_device_mesh)
         self._lora_rank = self.config.model.get("lora_rank", 0)
         self._is_lora = self.config.model.get("lora_adapter_path") is not None or self._lora_rank > 0
+        self._is_qlora = False
 
         self.role = role
         assert self.role in ["actor", "rollout", "ref", "actor_rollout", "actor_rollout_ref"]
@@ -363,6 +394,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         from verl.utils.torch_dtypes import PrecisionType
 
         AutoModelForVision2Seq = get_auto_model_for_vision2seq()
+        patch_transformers_auto_docstring_uniontype()
 
         assert role in ["actor", "ref"]
 
@@ -433,6 +465,11 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         if self.rank == 0:
             print(f"Model config after override: {actor_model_config}")
 
+        is_quantized_model = is_quantized_model_config(actor_model_config)
+        is_qlora = is_qlora_mode(self._is_lora, actor_model_config)
+        if role == "actor":
+            self._is_qlora = is_qlora
+
         # NOTE(fix me): tie_word_embedding causes meta_tensor init to hang
         init_context = get_init_weight_context_manager(
             use_meta_tensor=not actor_model_config.tie_word_embeddings, mesh=self.device_mesh
@@ -440,31 +477,41 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
         with init_context(), warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            has_remote_code = hasattr(actor_model_config, "auto_map") and any(
-                actor_model_config.architectures[0] in val for val in actor_model_config.auto_map.values()
-            )
-            if has_remote_code:
-                auto_class = next(
-                    k for k, v in actor_model_config.auto_map.items() if actor_model_config.architectures[0] in v
-                )
-                match auto_class:
-                    case "AutoModelForVision2Seq":
-                        actor_module_class = AutoModelForVision2Seq
-                    case "AutoModelForCausalLM":
-                        actor_module_class = AutoModelForCausalLM
-                    case "AutoModelForImageTextToText":
-                        actor_module_class = AutoModelForImageTextToText
-                    case _:
-                        actor_module_class = AutoModel
+            custom_model_cls_path = self.config.model.get("custom_model_cls", None)
+            if custom_model_cls_path:
+                actor_module_class = _load_class_from_path(custom_model_cls_path)
+                if not hasattr(actor_module_class, "from_pretrained"):
+                    raise TypeError(
+                        f"custom model class '{custom_model_cls_path}' does not implement from_pretrained()."
+                    )
+                if self.rank == 0:
+                    print(f"Using custom model class for {role}: {custom_model_cls_path}")
             else:
-                if type(actor_model_config) in AutoModelForVision2Seq._model_mapping.keys():
-                    actor_module_class = AutoModelForVision2Seq
-                elif type(actor_model_config) in AutoModelForCausalLM._model_mapping.keys():
-                    actor_module_class = AutoModelForCausalLM
-                elif type(actor_model_config) in AutoModelForImageTextToText._model_mapping.keys():
-                    actor_module_class = AutoModelForImageTextToText
+                has_remote_code = hasattr(actor_model_config, "auto_map") and any(
+                    actor_model_config.architectures[0] in val for val in actor_model_config.auto_map.values()
+                )
+                if has_remote_code:
+                    auto_class = next(
+                        k for k, v in actor_model_config.auto_map.items() if actor_model_config.architectures[0] in v
+                    )
+                    match auto_class:
+                        case "AutoModelForVision2Seq":
+                            actor_module_class = AutoModelForVision2Seq
+                        case "AutoModelForCausalLM":
+                            actor_module_class = AutoModelForCausalLM
+                        case "AutoModelForImageTextToText":
+                            actor_module_class = AutoModelForImageTextToText
+                        case _:
+                            actor_module_class = AutoModel
                 else:
-                    actor_module_class = AutoModel
+                    if type(actor_model_config) in AutoModelForVision2Seq._model_mapping.keys():
+                        actor_module_class = AutoModelForVision2Seq
+                    elif type(actor_model_config) in AutoModelForCausalLM._model_mapping.keys():
+                        actor_module_class = AutoModelForCausalLM
+                    elif type(actor_model_config) in AutoModelForImageTextToText._model_mapping.keys():
+                        actor_module_class = AutoModelForImageTextToText
+                    else:
+                        actor_module_class = AutoModel
 
             actor_module = actor_module_class.from_pretrained(
                 pretrained_model_name_or_path=local_path,
@@ -496,14 +543,25 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 tiled_mlp_shards=tiled_mlp_shards,
             )
 
-            # some parameters may not in torch_dtype. TODO(zhangchi.usc1992) remove this after we switch to fsdp2
-            actor_module.to(torch_dtype)
+            if not is_quantized_model:
+                # some parameters may not in torch_dtype. TODO(zhangchi.usc1992) remove this after we switch to fsdp2
+                actor_module.to(torch_dtype)
+            elif self.rank == 0:
+                print(f"Detected quantized {role} model. Skipping module.to({torch_dtype}).")
 
             if enable_gradient_checkpointing:
                 actor_module.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
 
         if self._is_lora:
             print("Applying LoRA to actor module")
+            if is_qlora:
+                actor_module, used_prepare_kbit = maybe_prepare_model_for_qlora(
+                    actor_module,
+                    enable_gradient_checkpointing=enable_gradient_checkpointing,
+                    logger=logger,
+                )
+                if used_prepare_kbit and self.rank == 0:
+                    print(f"Applied `prepare_model_for_kbit_training` for {role} module.")
             actor_module.enable_input_require_grads()
 
             lora_adapter_path = self.config.model.get("lora_adapter_path")
@@ -515,7 +573,19 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 # Copy adapter to local if needed
                 local_adapter_path = copy_to_local(lora_adapter_path, use_shm=self.config.model.get("use_shm", False))
 
-                actor_module = PeftModel.from_pretrained(actor_module, local_adapter_path, is_trainable=True)
+                try:
+                    if is_qlora:
+                        with temporary_weight_proxies_for_qlora(actor_module, logger=logger):
+                            actor_module = PeftModel.from_pretrained(actor_module, local_adapter_path, is_trainable=True)
+                    else:
+                        actor_module = PeftModel.from_pretrained(actor_module, local_adapter_path, is_trainable=True)
+                except Exception as exc:
+                    if is_qlora and (is_missing_weight_attr_error(exc) or is_peft_lora_injection_error(exc)):
+                        raise RuntimeError(
+                            "Failed to inject LoRA adapter into quantized base model. "
+                            "This usually means PEFT does not support the checkpoint's quantized linear class."
+                        ) from exc
+                    raise
                 peft_config = actor_module.peft_config["default"]
                 # Ensure task_type is TaskType enum, not string
                 if isinstance(peft_config.task_type, str):
@@ -528,10 +598,35 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                     "r": self.config.model.lora_rank,
                     "lora_alpha": self.config.model.lora_alpha,
                     "target_modules": convert_to_regular_types(self.config.model.target_modules),
+                    "target_parameters": convert_to_regular_types(self.config.model.target_parameters),
                     "exclude_modules": convert_to_regular_types(self.config.model.exclude_modules),
                     "bias": "none",
                 }
-                actor_module = get_peft_model(actor_module, LoraConfig(**lora_config))
+                try:
+                    if is_qlora:
+                        with temporary_weight_proxies_for_qlora(actor_module, logger=logger):
+                            actor_module = get_peft_model(actor_module, LoraConfig(**lora_config))
+                    else:
+                        actor_module = get_peft_model(actor_module, LoraConfig(**lora_config))
+                except Exception as exc:
+                    if is_qlora and (is_missing_weight_attr_error(exc) or is_peft_lora_injection_error(exc)):
+                        raise RuntimeError(
+                            "Failed to apply LoRA on quantized base model. "
+                            "This usually means PEFT does not support the checkpoint's quantized linear class."
+                        ) from exc
+                    raise
+
+            frozen_backbone, trainable_lora, frozen_examples, trainable_examples = enforce_lora_backbone_freeze(
+                actor_module, logger=logger
+            )
+            if self.rank == 0:
+                print(
+                    "LoRA strict-freeze "
+                    f"({role}): trainable adapter params={trainable_lora}, "
+                    f"newly frozen backbone params={frozen_backbone}. "
+                    f"Adapter examples: {', '.join(trainable_examples)}. "
+                    f"Frozen examples: {', '.join(frozen_examples)}"
+                )
 
         self.use_orig_params = fsdp_config.get("use_orig_params", False)
         if self.config.actor.get("freeze_vision_tower", False):
@@ -544,6 +639,14 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             else:
                 if self.rank == 0:
                     print("[actor model] No vision tower found.")
+
+        if is_qlora:
+            frozen_non_float, frozen_examples = disable_non_float_trainable_params(actor_module, logger=logger)
+            if frozen_non_float > 0 and self.rank == 0:
+                print(
+                    f"QLoRA: disabled gradients for {frozen_non_float} non-floating parameters before FSDP ({role}). "
+                    f"Examples: {', '.join(frozen_examples)}"
+                )
 
         # Apply QAT before FSDP wrapping (actor only)
         if role == "actor" and self._qat_enabled:
@@ -598,6 +701,12 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         # We force turn off CPUOffload for actor because it causes incorrect results when using grad accumulation
         cpu_offload = None if role == "actor" else CPUOffload(offload_params=True)
         fsdp_strategy = self.config.actor.strategy
+        sync_module_states = not is_quantized_model
+        if fsdp_strategy == "fsdp" and is_quantized_model and self.rank == 0:
+            print(
+                f"Detected quantized {role} model under FSDP1; disabling sync_module_states "
+                "to avoid unsupported collective dtypes."
+            )
         if fsdp_strategy == "fsdp":
             actor_module_fsdp = FSDP(
                 actor_module,
@@ -607,7 +716,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 device_id=get_device_id(),
                 sharding_strategy=sharding_strategy,  # zero3
                 mixed_precision=mixed_precision,
-                sync_module_states=True,
+                sync_module_states=sync_module_states,
                 device_mesh=self.device_mesh,
                 use_orig_params=self.use_orig_params,
                 forward_prefetch=fsdp_config.get("forward_prefetch", False),
@@ -631,9 +740,16 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 "reshard_after_forward": fsdp_config.reshard_after_forward,
                 "shard_placement_fn": get_shard_placement_fn(fsdp_size=self.device_mesh.shape[-1]),
             }
-            full_state = actor_module.state_dict()
+            full_state = None if is_quantized_model else actor_module.state_dict()
             apply_fsdp2(actor_module, fsdp_kwargs, fsdp_config)
-            fsdp2_load_full_state_dict(actor_module, full_state, fsdp_mesh, cpu_offload)
+            if is_quantized_model:
+                if self.rank == 0:
+                    print(
+                        f"Detected quantized {role} model under FSDP2; skipping fsdp2_load_full_state_dict "
+                        "to avoid unsupported collective dtypes."
+                    )
+            else:
+                fsdp2_load_full_state_dict(actor_module, full_state, fsdp_mesh, cpu_offload)
             actor_module_fsdp = actor_module
         else:
             raise NotImplementedError(f"not implement {fsdp_strategy}")
@@ -722,6 +838,13 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         self.rollout = get_rollout_class(rollout_config.name, rollout_config.mode)(
             config=rollout_config, model_config=model_config, device_mesh=rollout_device_mesh
         )
+        if self._is_qlora and getattr(self.rollout, "sleep_level", None) == 2:
+            self.rollout.sleep_level = 1
+            if self.rank == 0:
+                print(
+                    "Detected quantized QLoRA with rollout sleep_level=2; forcing sleep_level=1 "
+                    "to avoid base-weight resync collectives."
+                )
         log_gpu_memory_usage(f"After building {self.config.rollout.name} rollout", logger=logger)
 
         # Full params
@@ -739,6 +862,8 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             )
 
         # used for LoRA
+        if self._is_qlora:
+            validate_rollout_load_format_for_qlora(self.config.rollout.load_format)
         self.base_sync_done: bool = "dummy" not in self.config.rollout.load_format
         self.layered_summon = self.config.rollout.get("layered_summon", False)
 
@@ -1415,6 +1540,10 @@ class CriticWorker(Worker, DistProfilerExtension):
         if getattr(critic_model_config, "model_type", None) == "kimi_vl":
             critic_model_config.text_config.topk_method = "greedy"
 
+        is_quantized_model = is_quantized_model_config(critic_model_config)
+        is_qlora = is_qlora_mode(self._is_lora, critic_model_config)
+        self._is_qlora = is_qlora
+
         init_context = get_init_weight_context_manager(
             use_meta_tensor=not critic_model_config.tie_word_embeddings, mesh=self.device_mesh
         )
@@ -1451,14 +1580,25 @@ class CriticWorker(Worker, DistProfilerExtension):
                 tiled_mlp_shards=tiled_mlp_shards,
             )
 
-            # some parameters may not in torch_dtype
-            critic_module.to(torch_dtype)
+            if not is_quantized_model:
+                # some parameters may not in torch_dtype
+                critic_module.to(torch_dtype)
+            elif self.rank == 0:
+                print(f"Detected quantized critic model. Skipping module.to({torch_dtype}).")
 
             if config.model.get("enable_gradient_checkpointing", False):
                 critic_module.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
 
         if self._is_lora:
             print("Applying LoRA to critic module")
+            if is_qlora:
+                critic_module, used_prepare_kbit = maybe_prepare_model_for_qlora(
+                    critic_module,
+                    enable_gradient_checkpointing=config.model.get("enable_gradient_checkpointing", False),
+                    logger=logger,
+                )
+                if used_prepare_kbit and self.rank == 0:
+                    print("Applied `prepare_model_for_kbit_training` for critic module.")
             critic_module.enable_input_require_grads()
 
             # Check if we should load a pre-trained LoRA adapter
@@ -1471,24 +1611,59 @@ class CriticWorker(Worker, DistProfilerExtension):
                 # Copy adapter to local if needed
                 local_adapter_path = copy_to_local(lora_adapter_path, use_shm=self.config.model.get("use_shm", False))
 
-                critic_module = PeftModel.from_pretrained(critic_module, local_adapter_path, is_trainable=True)
+                try:
+                    if is_qlora:
+                        with temporary_weight_proxies_for_qlora(critic_module, logger=logger):
+                            critic_module = PeftModel.from_pretrained(critic_module, local_adapter_path, is_trainable=True)
+                    else:
+                        critic_module = PeftModel.from_pretrained(critic_module, local_adapter_path, is_trainable=True)
+                except Exception as exc:
+                    if is_qlora and (is_missing_weight_attr_error(exc) or is_peft_lora_injection_error(exc)):
+                        raise RuntimeError(
+                            "Failed to inject LoRA adapter into quantized critic base model. "
+                            "This usually means PEFT does not support the checkpoint's quantized linear class."
+                        ) from exc
+                    raise
                 peft_config = critic_module.peft_config["default"]
                 # Ensure task_type is TaskType enum, not string
-                # Use TOKEN_CLS for Critic since it's loaded as AutoModelForTokenClassification
                 if isinstance(peft_config.task_type, str):
-                    peft_config.task_type = TaskType.TOKEN_CLS
+                    peft_config.task_type = TaskType.CAUSAL_LM
 
             else:
                 # Convert config to regular Python types before creating PEFT model
-                # Use TOKEN_CLS for Critic since it's loaded as AutoModelForTokenClassification
                 lora_config = {
-                    "task_type": TaskType.TOKEN_CLS,
+                    "task_type": TaskType.CAUSAL_LM,
                     "r": self.config.model.lora_rank,
                     "lora_alpha": self.config.model.lora_alpha,
                     "target_modules": convert_to_regular_types(self.config.model.target_modules),
+                    "exclude_modules": convert_to_regular_types(self.config.model.exclude_modules),
                     "bias": "none",
                 }
-                critic_module = get_peft_model(critic_module, LoraConfig(**lora_config))
+                try:
+                    if is_qlora:
+                        with temporary_weight_proxies_for_qlora(critic_module, logger=logger):
+                            critic_module = get_peft_model(critic_module, LoraConfig(**lora_config))
+                    else:
+                        critic_module = get_peft_model(critic_module, LoraConfig(**lora_config))
+                except Exception as exc:
+                    if is_qlora and (is_missing_weight_attr_error(exc) or is_peft_lora_injection_error(exc)):
+                        raise RuntimeError(
+                            "Failed to apply LoRA on quantized critic base model. "
+                            "This usually means PEFT does not support the checkpoint's quantized linear class."
+                        ) from exc
+                    raise
+
+            frozen_backbone, trainable_lora, frozen_examples, trainable_examples = enforce_lora_backbone_freeze(
+                critic_module, logger=logger
+            )
+            if self.rank == 0:
+                print(
+                    "LoRA strict-freeze (critic): "
+                    f"trainable adapter params={trainable_lora}, "
+                    f"newly frozen backbone params={frozen_backbone}. "
+                    f"Adapter examples: {', '.join(trainable_examples)}. "
+                    f"Frozen examples: {', '.join(frozen_examples)}"
+                )
 
         if self.rank == 0:
             print_model_size(critic_module)
@@ -1531,7 +1706,22 @@ class CriticWorker(Worker, DistProfilerExtension):
                 if self.rank == 0:
                     print("[critic model] No vision tower found.")
 
+        if is_qlora:
+            frozen_non_float, frozen_examples = disable_non_float_trainable_params(critic_module, logger=logger)
+            if frozen_non_float > 0 and self.rank == 0:
+                print(
+                    "QLoRA: disabled gradients for "
+                    f"{frozen_non_float} non-floating critic parameters before FSDP. "
+                    f"Examples: {', '.join(frozen_examples)}"
+                )
+
         # Note: We force turn off CPUOffload for critic because it causes incorrect results when using grad accumulation
+        sync_module_states = not is_quantized_model
+        if config.strategy == "fsdp" and is_quantized_model and self.rank == 0:
+            print(
+                "Detected quantized critic model under FSDP1; disabling sync_module_states "
+                "to avoid unsupported collective dtypes."
+            )
         if config.strategy == "fsdp":
             critic_module = FSDP(
                 critic_module,
@@ -1541,7 +1731,7 @@ class CriticWorker(Worker, DistProfilerExtension):
                 device_id=get_device_id(),
                 sharding_strategy=sharding_strategy,
                 mixed_precision=mixed_precision,
-                sync_module_states=True,
+                sync_module_states=sync_module_states,
                 forward_prefetch=self.config.model.fsdp_config.forward_prefetch,
                 device_mesh=self.device_mesh,
                 cpu_offload=None,
@@ -1564,9 +1754,16 @@ class CriticWorker(Worker, DistProfilerExtension):
                 "reshard_after_forward": fsdp_config.reshard_after_forward,
                 "shard_placement_fn": get_shard_placement_fn(fsdp_size=self.device_mesh.shape[-1]),
             }
-            full_state = critic_module.state_dict()
+            full_state = None if is_quantized_model else critic_module.state_dict()
             apply_fsdp2(critic_module, fsdp_kwargs, fsdp_config)
-            fsdp2_load_full_state_dict(critic_module, full_state, fsdp_mesh, offload_policy)
+            if is_quantized_model:
+                if self.rank == 0:
+                    print(
+                        "Detected quantized critic model under FSDP2; skipping fsdp2_load_full_state_dict "
+                        "to avoid unsupported collective dtypes."
+                    )
+            else:
+                fsdp2_load_full_state_dict(critic_module, full_state, fsdp_mesh, offload_policy)
         else:
             raise NotImplementedError(f"Unknown strategy {config.strategy}")
 

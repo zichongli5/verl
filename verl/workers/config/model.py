@@ -104,6 +104,10 @@ class HFModelConfig(BaseConfig):
     use_shm: bool = False
     trust_remote_code: bool = False
 
+    # fully qualified model class path used to bypass AutoModel resolution
+    # supports "pkg.module:ClassName" or "pkg.module.ClassName"
+    custom_model_cls: Optional[str] = None
+
     # custom chat template for the model
     custom_chat_template: Optional[str] = None
 

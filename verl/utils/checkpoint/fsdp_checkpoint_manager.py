@@ -41,6 +41,55 @@ logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
 
 
+def _normalize_peft_checkpoint_keys_for_model(state_dict, expected_keys: set[str]):
+    """Normalize PEFT/QLoRA checkpoint keys to match the current model schema."""
+    quantized_suffixes = (
+        "weight",
+        "bias",
+        "weight_packed",
+        "weight_scale",
+        "weight_global_scale",
+    )
+
+    def _strip_base_layer_once(key: str) -> str:
+        return key.replace(".base_layer.", ".", 1)
+
+    def _add_base_layer_before_suffix(key: str) -> list[str]:
+        if ".base_layer." in key:
+            return []
+        out = []
+        for suffix in quantized_suffixes:
+            token = f".{suffix}"
+            if key.endswith(token):
+                module_key = key[: -len(token)]
+                out.append(f"{module_key}.base_layer{token}")
+        return out
+
+    rewritten = 0
+    normalized = state_dict.__class__() if hasattr(state_dict, "__class__") else {}
+    for key, value in state_dict.items():
+        if key in expected_keys:
+            new_key = key
+        else:
+            candidates = []
+            if ".base_layer." in key:
+                candidates.append(_strip_base_layer_once(key))
+            candidates.extend(_add_base_layer_before_suffix(key))
+            matched = [candidate for candidate in candidates if candidate in expected_keys]
+            if len(matched) > 1:
+                raise RuntimeError(f"Ambiguous PEFT checkpoint key normalization for {key}: candidates={matched}")
+            new_key = matched[0] if matched else key
+
+        if new_key != key:
+            rewritten += 1
+        if new_key in normalized and new_key != key:
+            raise RuntimeError(
+                f"Checkpoint key normalization collision while normalizing PEFT/QLoRA keys: {key} -> {new_key}"
+            )
+        normalized[new_key] = value
+    return normalized, rewritten
+
+
 @dataclass
 class FSDPConfig:
     """Configuration for FSDP checkpointing.
@@ -139,7 +188,25 @@ class FSDPCheckpointManager(BaseCheckpointManager):
                 remote_model_path = os.path.join(local_path, f"model_world_size_{self.world_size}_rank_{self.rank}.pt")
                 local_model_path = copy_to_local(remote_model_path)
                 model_state_dict = torch.load(local_model_path, weights_only=False)
-                self.model.load_state_dict(model_state_dict)
+                try:
+                    self.model.load_state_dict(model_state_dict)
+                except RuntimeError as exc:
+                    err_msg = str(exc)
+                    if "Unexpected key(s) in state_dict" not in err_msg or ".base_layer." not in err_msg:
+                        raise
+                    expected_state_keys = set(self.model.state_dict().keys())
+                    normalized_state_dict, rewritten = _normalize_peft_checkpoint_keys_for_model(
+                        model_state_dict, expected_state_keys
+                    )
+                    if rewritten == 0:
+                        raise
+                    self.model.load_state_dict(normalized_state_dict)
+                    log_with_rank(
+                        "Resumed checkpoint with PEFT key compatibility normalization "
+                        f"({rewritten} keys rewritten).",
+                        rank=self.rank,
+                        logger=logger,
+                    )
                 log_with_rank(f"Loaded model from {remote_model_path}", rank=self.rank, logger=logger)
 
             if self.should_load_optimizer:

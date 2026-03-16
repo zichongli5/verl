@@ -16,7 +16,9 @@
 Compatibility utilities for different versions of transformers library.
 """
 
+import importlib
 import importlib.metadata
+import types
 from functools import lru_cache
 from typing import Optional
 
@@ -72,3 +74,39 @@ def get_auto_model_for_vision2seq():
         return AutoModelForVision2Seq
 
     return AutoModelForImageTextToText
+
+
+def patch_transformers_auto_docstring_uniontype() -> bool:
+    """Patch transformers auto docstring handling for ``A | B`` annotations."""
+    union_type = getattr(types, "UnionType", None)
+    if union_type is None:
+        return False
+
+    try:
+        auto_docstring_module = importlib.import_module("transformers.utils.auto_docstring")
+    except Exception:
+        return False
+
+    original = getattr(auto_docstring_module, "_process_parameter_type", None)
+    if original is None or getattr(original, "_verl_uniontype_patch", False):
+        return False
+
+    def _patched_process_parameter_type(param, param_name, func):
+        try:
+            return original(param, param_name, func)
+        except AttributeError:
+            annotation = getattr(param, "annotation", None)
+            if not isinstance(annotation, union_type):
+                raise
+
+            param_type = str(annotation).replace("transformers.", "~")
+            optional = "None" in param_type or "NoneType" in param_type
+            for none_marker in ("NoneType | ", "None | ", " | NoneType", " | None"):
+                param_type = param_type.replace(none_marker, "")
+            if optional:
+                param_type = f"Optional[{param_type}]"
+            return param_type, optional
+
+    _patched_process_parameter_type._verl_uniontype_patch = True
+    auto_docstring_module._process_parameter_type = _patched_process_parameter_type
+    return True

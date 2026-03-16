@@ -21,6 +21,10 @@ use_shm: False
 # whether to trust remote code.
 trust_remote_code: False
 
+# fully qualified model class path to bypass AutoModel/remote modeling class resolution.
+# supports either "pkg.module:ClassName" or "pkg.module.ClassName"
+custom_model_cls: null
+
 # custom chat template for the model
 custom_chat_template: null
 

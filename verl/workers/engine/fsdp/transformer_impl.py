@@ -16,6 +16,7 @@ The concrete Engine implementation using PyTorch FullyShardedDataParallel (FSDP)
 """
 
 import gc
+import importlib
 import logging
 import os
 import warnings
@@ -61,6 +62,15 @@ from verl.utils.fsdp_utils import (
 )
 from verl.utils.model import convert_weight_keys, extract_multi_modal_inputs
 from verl.utils.py_functional import convert_to_regular_types
+from verl.utils.qlora import (
+    enforce_lora_backbone_freeze,
+    is_missing_weight_attr_error,
+    is_peft_lora_injection_error,
+    is_qlora_mode,
+    is_quantized_model_config,
+    maybe_prepare_model_for_qlora,
+    temporary_weight_proxies_for_qlora,
+)
 from verl.utils.torch_functional import logprobs_from_logits
 from verl.utils.ulysses import (
     gather_outputs_and_unpad,
@@ -79,6 +89,24 @@ logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 device_name = get_device_name()
+
+
+def _load_class_from_path(class_path: str):
+    if not class_path:
+        raise ValueError("custom model class path is empty")
+    if ":" in class_path:
+        module_name, class_name = class_path.split(":", maxsplit=1)
+    elif "." in class_path:
+        module_name, class_name = class_path.rsplit(".", maxsplit=1)
+    else:
+        raise ValueError(
+            f"Invalid class path '{class_path}'. Expected 'module.submodule:ClassName' or "
+            "'module.submodule.ClassName'."
+        )
+    module = importlib.import_module(module_name)
+    if not hasattr(module, class_name):
+        raise AttributeError(f"Class '{class_name}' not found in module '{module_name}'.")
+    return getattr(module, class_name)
 
 
 class FSDPEngine(BaseEngine):
@@ -131,7 +159,8 @@ class FSDPEngine(BaseEngine):
         # set FSDP offload params
         self._is_offload_param = self.engine_config.param_offload
         self._is_offload_optimizer = self.engine_config.optimizer_offload
-        self._is_lora = self.model_config.lora_rank > 0
+        self._is_lora = self.model_config.lora_rank > 0 or self.model_config.lora_adapter_path is not None
+        self._is_qlora = is_qlora_mode(self._is_lora, self.model_config.hf_config)
 
         # QAT (Quantization-Aware Training)
         self._qat_config = getattr(self.engine_config, "qat", None)
@@ -232,6 +261,18 @@ class FSDPEngine(BaseEngine):
             warnings.simplefilter("ignore")
 
             auto_class = get_hf_auto_model_class(hf_config=self.model_config.hf_config)
+            custom_model_cls_path = getattr(self.model_config, "custom_model_cls", None)
+            if custom_model_cls_path:
+                auto_class = _load_class_from_path(custom_model_cls_path)
+                if not hasattr(auto_class, "from_pretrained"):
+                    raise TypeError(
+                        f"custom model class '{custom_model_cls_path}' does not implement from_pretrained()."
+                    )
+                if self.rank == 0:
+                    print(f"Using custom model class for engine: {custom_model_cls_path}")
+
+            is_quantized_model = is_quantized_model_config(self.model_config.hf_config)
+            self._is_quantized_model = is_quantized_model
 
             module = auto_class.from_pretrained(
                 pretrained_model_name_or_path=self.model_config.local_path,
@@ -261,14 +302,25 @@ class FSDPEngine(BaseEngine):
                 fused_kernels_backend=fused_kernels_backend,
             )
 
-            # some parameters may not in torch_dtype
-            module.to(torch_dtype)
+            if not is_quantized_model:
+                # some parameters may not in torch_dtype
+                module.to(torch_dtype)
+            elif self.rank == 0:
+                print(f"Detected quantized model. Skipping module.to({torch_dtype}).")
 
             if self.model_config.enable_gradient_checkpointing:
                 module.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
         return module
 
     def _build_lora_module(self, module):
+        if self._is_qlora:
+            module, used_prepare_kbit = maybe_prepare_model_for_qlora(
+                module,
+                enable_gradient_checkpointing=self.model_config.enable_gradient_checkpointing,
+                logger=logger,
+            )
+            if used_prepare_kbit and self.rank == 0:
+                print("Applied `prepare_model_for_kbit_training` for engine module.")
         module.enable_input_require_grads()
 
         lora_adapter_path = getattr(self.model_config, "lora_adapter_path", None)
@@ -281,7 +333,19 @@ class FSDPEngine(BaseEngine):
             # Copy adapter to local if needed
             local_adapter_path = copy_to_local(lora_adapter_path, use_shm=self.model_config.use_shm)
 
-            module = PeftModel.from_pretrained(module, local_adapter_path, is_trainable=True)
+            try:
+                if self._is_qlora:
+                    with temporary_weight_proxies_for_qlora(module, logger=logger):
+                        module = PeftModel.from_pretrained(module, local_adapter_path, is_trainable=True)
+                else:
+                    module = PeftModel.from_pretrained(module, local_adapter_path, is_trainable=True)
+            except Exception as exc:
+                if self._is_qlora and (is_missing_weight_attr_error(exc) or is_peft_lora_injection_error(exc)):
+                    raise RuntimeError(
+                        "Failed to inject LoRA adapter into quantized base model. "
+                        "This usually means PEFT does not support the checkpoint's quantized linear class."
+                    ) from exc
+                raise
             peft_config = module.peft_config["default"]
             # Ensure task_type is TaskType enum, not string
             if isinstance(peft_config.task_type, str):
@@ -297,7 +361,31 @@ class FSDPEngine(BaseEngine):
                 "exclude_modules": convert_to_regular_types(self.model_config.exclude_modules),
                 "bias": "none",
             }
-            module = get_peft_model(module, LoraConfig(**lora_config))
+            try:
+                if self._is_qlora:
+                    with temporary_weight_proxies_for_qlora(module, logger=logger):
+                        module = get_peft_model(module, LoraConfig(**lora_config))
+                else:
+                    module = get_peft_model(module, LoraConfig(**lora_config))
+            except Exception as exc:
+                if self._is_qlora and (is_missing_weight_attr_error(exc) or is_peft_lora_injection_error(exc)):
+                    raise RuntimeError(
+                        "Failed to apply LoRA on quantized base model. "
+                        "This usually means PEFT does not support the checkpoint's quantized linear class."
+                    ) from exc
+                raise
+
+        frozen_backbone, trainable_lora, frozen_examples, trainable_examples = enforce_lora_backbone_freeze(
+            module, logger=logger
+        )
+        if self.rank == 0:
+            print(
+                "LoRA strict-freeze (engine): "
+                f"trainable adapter params={trainable_lora}, "
+                f"newly frozen backbone params={frozen_backbone}. "
+                f"Adapter examples: {', '.join(trainable_examples)}. "
+                f"Frozen examples: {', '.join(frozen_examples)}"
+            )
 
         return module
 
@@ -329,6 +417,7 @@ class FSDPEngine(BaseEngine):
         sharding_strategy = get_sharding_strategy(fsdp_mesh)
 
         # Note: We force turn off CPUOffload because it causes incorrect results when using grad accumulation
+        is_quantized_model = getattr(self, "_is_quantized_model", False)
         if self.engine_config.strategy == "fsdp":
             # cpu_offload:
             # - actor: None
@@ -343,6 +432,12 @@ class FSDPEngine(BaseEngine):
                 self._is_offload_param = False
                 self._is_offload_optimizer = False
 
+            sync_module_states = not is_quantized_model
+            if is_quantized_model and self.rank == 0:
+                print(
+                    "Detected quantized model under FSDP1 engine; disabling sync_module_states "
+                    "to avoid unsupported collective dtypes."
+                )
             module = FSDP(
                 module,
                 param_init_fn=init_fn,
@@ -350,7 +445,7 @@ class FSDPEngine(BaseEngine):
                 device_id=get_device_id(),
                 sharding_strategy=sharding_strategy,
                 mixed_precision=mixed_precision,
-                sync_module_states=True,
+                sync_module_states=sync_module_states,
                 device_mesh=self.device_mesh,
                 forward_prefetch=self.engine_config.forward_prefetch,
                 use_orig_params=self.engine_config.use_orig_params,
@@ -376,9 +471,16 @@ class FSDPEngine(BaseEngine):
                 "offload_policy": offload_policy,
                 "reshard_after_forward": self.engine_config.reshard_after_forward,
             }
-            full_state = module.state_dict()
+            full_state = None if is_quantized_model else module.state_dict()
             apply_fsdp2(module, fsdp_kwargs, self.engine_config)
-            fsdp2_load_full_state_dict(module, full_state, fsdp_mesh, offload_policy)
+            if is_quantized_model:
+                if self.rank == 0:
+                    print(
+                        "Detected quantized model under FSDP2 engine; skipping fsdp2_load_full_state_dict "
+                        "to avoid unsupported collective dtypes."
+                    )
+            else:
+                fsdp2_load_full_state_dict(module, full_state, fsdp_mesh, offload_policy)
         else:
             raise NotImplementedError(f"Unknown strategy {self.engine_config.strategy}")
 

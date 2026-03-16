@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-
+import inspect
 
 from msgspec import field
 from packaging import version as vs
@@ -73,6 +73,22 @@ class VLLMHijack:
                 # loading weights, throwing an exception if validation fails.
                 peft_helper.validate_legal(self.lora_config)
 
+                lora_extra_vocab_size = getattr(self.lora_config, "lora_extra_vocab_size", None)
+                if lora_extra_vocab_size is None:
+                    lora_extra_vocab_size = getattr(self.lora_config, "max_lora_extra_vocab_size", 0)
+                lora_extra_vocab_size = int(lora_extra_vocab_size)
+
+                def _filter_kwargs_for(method, kwargs):
+                    try:
+                        method_sig = inspect.signature(method)
+                    except (TypeError, ValueError):
+                        return kwargs
+
+                    if any(param.kind == inspect.Parameter.VAR_KEYWORD for param in method_sig.parameters.values()):
+                        return kwargs
+
+                    return {key: value for key, value in kwargs.items() if key in method_sig.parameters}
+
                 # For some models like Qwen2VL, we need to use hf_to_vllm_mapper
                 # to ensure correct loading of lora weights.
                 model = self._adapter_manager.model
@@ -87,33 +103,43 @@ class VLLMHijack:
                     "dtype": self.lora_config.lora_dtype,
                     "weights_mapper": hf_to_vllm_mapper,
                 }
+                if hasattr(self, "vocab_size"):
+                    lora_request_kwargs["model_vocab_size"] = self.vocab_size
+                    lora_request_kwargs["target_embedding_padding"] = self.vocab_size + lora_extra_vocab_size
+                if hasattr(self, "embedding_modules"):
+                    lora_request_kwargs["embedding_modules"] = self.embedding_modules
                 if hasattr(self, "embedding_padding_modules"):
                     lora_request_kwargs["embedding_modules"] = self.embedding_modules
                     lora_request_kwargs["embedding_padding_modules"] = self.embedding_padding_modules
-                else:
-                    lora_request_kwargs["model_vocab_size"] = self.vocab_size
-                if hasattr(self.lora_config, "lora_extra_vocab_size"):
-                    lora_request_kwargs["target_embedding_padding"] = (
-                        self.vocab_size + self.lora_config.lora_extra_vocab_size
-                    )
                 if isinstance(lora_request, TensorLoRARequest):
-                    lora = self._lora_model_cls.from_lora_tensors(
-                        tensors=lora_tensors,
-                        **lora_request_kwargs,
-                    )
+                    tensor_kwargs = dict(lora_request_kwargs)
+                    tensor_kwargs["tensors"] = lora_tensors
+                    tensor_kwargs["embeddings"] = None
+                    tensor_kwargs = _filter_kwargs_for(self._lora_model_cls.from_lora_tensors, tensor_kwargs)
+                    lora = self._lora_model_cls.from_lora_tensors(**tensor_kwargs)
                 else:
-                    lora = self._lora_model_cls.from_local_checkpoint(
-                        lora_path,
-                        expected_lora_modules,
-                        **lora_request_kwargs,
+                    local_checkpoint_kwargs = dict(lora_request_kwargs)
+                    local_checkpoint_kwargs["lora_path"] = lora_path
+                    local_checkpoint_kwargs["expected_lora_modules"] = expected_lora_modules
+                    local_checkpoint_kwargs = _filter_kwargs_for(
+                        self._lora_model_cls.from_local_checkpoint, local_checkpoint_kwargs
                     )
-            except Exception:
-                raise
+                    if "lora_path" in local_checkpoint_kwargs and "expected_lora_modules" in local_checkpoint_kwargs:
+                        lora = self._lora_model_cls.from_local_checkpoint(**local_checkpoint_kwargs)
+                    else:
+                        legacy_kwargs = _filter_kwargs_for(self._lora_model_cls.from_local_checkpoint, lora_request_kwargs)
+                        lora = self._lora_model_cls.from_local_checkpoint(
+                            lora_path,
+                            expected_lora_modules,
+                            **legacy_kwargs,
+                        )
+            except Exception as e:
+                raise e
 
-            if getattr(lora, "extra_vocab_size", 0) > getattr(self.lora_config, "lora_extra_vocab_size", 0):
+            if getattr(lora, "extra_vocab_size", 0) > lora_extra_vocab_size:
                 raise ValueError(
                     f"LoRA added vocab size {lora.extra_vocab_size} is greater than lora_extra_vocab_size "
-                    f"{self.lora_config.lora_extra_vocab_size}."
+                    f"{lora_extra_vocab_size}."
                 )
             return lora
 
