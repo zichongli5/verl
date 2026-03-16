@@ -75,6 +75,10 @@ policy_loss:
   # KL divergence penalty coefficient
   ppo_kl_coef: 0.1
 
+  # Keep only top-p percent highest-entropy response tokens for training.
+  # Set to 100 for default behavior (no entropy-based token filtering).
+  top_entropy_token_percent: 100.0
+
 # Constant C in Dual-clip PPO; clips when advantage < 0 and ratio > C
 clip_ratio_c: 3.0
 

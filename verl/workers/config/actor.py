@@ -80,6 +80,8 @@ class PolicyLossConfig(BaseConfig):
         clip_cov_ub (float): Upper bound for clip-cov loss.
         kl_cov_ratio (float): Ratio of tokens to be applied KL penalty for kl-cov loss.
         ppo_kl_coef (float): KL divergence penalty coefficient.
+        top_entropy_token_percent (float): Percentage of highest-entropy response tokens kept for training.
+            Must be in (0, 100]. Set to 100 to preserve default behavior.
         rollout_correction (RolloutCorrectionConfig): Configuration for rollout correction.
     """
 
@@ -89,6 +91,7 @@ class PolicyLossConfig(BaseConfig):
     clip_cov_ub: float = 5.0
     kl_cov_ratio: float = 0.0002
     ppo_kl_coef: float = 0.1
+    top_entropy_token_percent: float = 100.0
     rollout_correction: RolloutCorrectionConfig = field(default_factory=RolloutCorrectionConfig)
 
 
@@ -208,6 +211,13 @@ class ActorConfig(BaseConfig):
         ]
         if self.loss_agg_mode not in valid_loss_agg_modes:
             raise ValueError(f"Invalid loss_agg_mode: {self.loss_agg_mode}")
+
+        top_entropy_token_percent = self.policy_loss.top_entropy_token_percent
+        if top_entropy_token_percent <= 0 or top_entropy_token_percent > 100:
+            raise ValueError(
+                "Invalid policy_loss.top_entropy_token_percent: "
+                f"{top_entropy_token_percent}. It must be in (0, 100]."
+            )
 
     def validate(self, n_gpus: int, train_batch_size: int, model_config: dict = None):
         """Validate actor configuration with runtime parameters."""

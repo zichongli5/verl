@@ -133,6 +133,37 @@ def compute_response_mask(data: DataProto):
     return attention_mask[:, -response_length:]
 
 
+def select_top_entropy_response_mask(
+    response_mask: torch.Tensor, token_entropy: torch.Tensor, top_entropy_token_percent: float
+) -> torch.Tensor:
+    """Keep only the top-p highest-entropy valid response tokens per sequence."""
+    if response_mask.shape != token_entropy.shape:
+        raise ValueError(f"Shape mismatch: {response_mask.shape=} vs {token_entropy.shape=}")
+    if top_entropy_token_percent <= 0 or top_entropy_token_percent > 100:
+        raise ValueError(
+            f"Invalid top_entropy_token_percent={top_entropy_token_percent}. It must be in (0, 100]."
+        )
+    if top_entropy_token_percent >= 100:
+        return response_mask
+
+    valid_mask = response_mask > 0
+    valid_token_counts = valid_mask.sum(dim=-1)
+    keep_token_counts = torch.ceil(valid_token_counts.to(torch.float32) * (top_entropy_token_percent / 100.0)).to(
+        torch.long
+    )
+    keep_token_counts = torch.where(valid_token_counts > 0, torch.clamp(keep_token_counts, min=1), keep_token_counts)
+
+    masked_entropy = torch.nan_to_num(token_entropy, nan=float("-inf"))
+    masked_entropy = masked_entropy.masked_fill(~valid_mask, float("-inf"))
+
+    sorted_indices = torch.argsort(masked_entropy, dim=-1, descending=True)
+    ranks = torch.argsort(sorted_indices, dim=-1)
+    keep_mask = ranks < keep_token_counts.unsqueeze(-1)
+    filtered_mask = valid_mask & keep_mask
+
+    return filtered_mask.to(dtype=response_mask.dtype)
+
+
 def compute_advantage(
     data: DataProto,
     adv_estimator: AdvantageEstimator,
@@ -1109,6 +1140,35 @@ class RayPPOTrainer:
         )
         metrics.update(global_balance_stats)
 
+    def _maybe_apply_top_entropy_token_mask(self, batch: DataProto, entropys: torch.Tensor, metrics: dict) -> None:
+        """Optionally replace response_mask with a top-entropy-token mask."""
+        top_entropy_token_percent = float(
+            self.config.actor_rollout_ref.actor.policy_loss.get("top_entropy_token_percent", 100.0)
+        )
+        if top_entropy_token_percent >= 100:
+            return
+
+        response_mask = batch.batch["response_mask"]
+        filtered_response_mask = select_top_entropy_response_mask(
+            response_mask=response_mask,
+            token_entropy=entropys,
+            top_entropy_token_percent=top_entropy_token_percent,
+        )
+        num_tokens_before = int((response_mask > 0).sum().item())
+        num_tokens_after = int((filtered_response_mask > 0).sum().item())
+        batch.batch["response_mask"] = filtered_response_mask
+
+        metrics.update(
+            {
+                "actor/top_entropy_token_percent": top_entropy_token_percent,
+                "actor/top_entropy_tokens_before": float(num_tokens_before),
+                "actor/top_entropy_tokens_after": float(num_tokens_after),
+                "actor/top_entropy_kept_fraction": (
+                    float(num_tokens_after) / float(num_tokens_before) if num_tokens_before > 0 else 0.0
+                ),
+            }
+        )
+
     def _compute_values(self, batch: DataProto) -> DataProto:
         if self.use_legacy_worker_impl == "disable":
             batch_td = batch.to_tensordict()
@@ -1441,6 +1501,7 @@ class RayPPOTrainer:
                                 "perf/mfu/actor_infer": old_log_prob_mfu,
                             }
                             metrics.update(old_log_prob_metrics)
+                            self._maybe_apply_top_entropy_token_mask(batch=batch, entropys=entropys, metrics=metrics)
                             old_log_prob.batch.pop("entropys")
                             if "routed_experts" in batch.batch and "routed_experts" in old_log_prob.batch:
                                 raise ValueError(

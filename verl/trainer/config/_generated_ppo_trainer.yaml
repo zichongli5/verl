@@ -78,6 +78,7 @@ actor_rollout_ref:
       clip_cov_ub: 5.0
       kl_cov_ratio: 0.0002
       ppo_kl_coef: 0.1
+      top_entropy_token_percent: 100.0
     clip_ratio_c: 3.0
     loss_agg_mode: token-mean
     loss_scale_factor: null

@@ -21,6 +21,7 @@ from verl.workers.config import (
     FSDPActorConfig,
     McoreActorConfig,
     OptimizerConfig,
+    PolicyLossConfig,
 )
 
 
@@ -203,6 +204,18 @@ class TestActorConfig(unittest.TestCase):
                 rollout_n=1,
             )
         self.assertIn("Please set at least one", str(cm.exception))
+
+        with self.assertRaises((ValueError, AssertionError)) as cm:
+            ActorConfig(
+                strategy="fsdp",
+                use_dynamic_bsz=True,
+                ppo_micro_batch_size=None,
+                ppo_micro_batch_size_per_gpu=None,
+                policy_loss=PolicyLossConfig(top_entropy_token_percent=0),
+                optim=optim,
+                rollout_n=1,
+            )
+        self.assertIn("Invalid policy_loss.top_entropy_token_percent", str(cm.exception))
 
         config = ActorConfig(
             strategy="fsdp",
